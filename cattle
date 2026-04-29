@@ -1,0 +1,208 @@
+
+
+import subprocess, os, random, warnings
+import numpy as np
+from PIL import Image
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras.applications import EfficientNetB3
+from tensorflow.keras.applications.efficientnet import preprocess_input
+from google.colab import files
+import gradio as gr
+
+warnings.filterwarnings('ignore')
+
+print("🚀 Starting SUPER FAST LivestockAI (Fixed Version)...")
+
+
+BASE_DIR = '/content/livestock_dataset'
+BREED_DIR = os.path.join(BASE_DIR, 'breed')
+DISEASE_DIR = os.path.join(BASE_DIR, 'disease')
+
+BREED_CLASSES = ['surti_buffalo', 'murrah_buffalo', 'sahiwal_cow', 'gir_cow']
+BREED_TO_GROUP = {'surti_buffalo':'buffalo', 'murrah_buffalo':'buffalo',
+                  'sahiwal_cow':'cow', 'gir_cow':'cow'}
+
+for cls in BREED_CLASSES:
+    os.makedirs(os.path.join(BREED_DIR, cls), exist_ok=True)
+for cls in ['buffalo_healthy', 'buffalo_lumpy', 'cow_healthy', 'cow_lumpy']:
+    os.makedirs(os.path.join(DISEASE_DIR, cls), exist_ok=True)
+
+CFG = {
+    'IMG_SIZE': (224, 224),
+    'BATCH_SIZE': 32,
+    'SEED': 42,
+    'BREED_EPOCHS': 6,
+    'DIS_EPOCHS': 6,
+    'BREED_MODEL_PATH': '/content/breed_model.h5',
+    'DIS_MODEL_PATH': '/content/disease_model.h5',
+}
+
+tf.random.set_seed(CFG['SEED'])
+IMG_H, IMG_W = CFG['IMG_SIZE']
+
+
+def upload_to_folder(folder, label):
+    print(f"\n📤 Upload: {label}")
+    uploaded = files.upload()
+    for fname, data in uploaded.items():
+        with open(os.path.join(folder, fname), 'wb') as f:
+            f.write(data)
+    print(f"✅ Saved to {label}")
+
+print("=== PHASE A: Breed Healthy Images ===")
+upload_to_folder(os.path.join(BREED_DIR, 'surti_buffalo'), 'Surti Buffalo')
+upload_to_folder(os.path.join(BREED_DIR, 'murrah_buffalo'), 'Murrah Buffalo (Black)')
+upload_to_folder(os.path.join(BREED_DIR, 'sahiwal_cow'), 'Sahiwal Cow')
+upload_to_folder(os.path.join(BREED_DIR, 'gir_cow'), 'Gir Cow')
+
+print("\n=== PHASE B: Lumpy Images Only ===")
+upload_to_folder(os.path.join(DISEASE_DIR, 'buffalo_lumpy'), 'Buffalo Lumpy')
+upload_to_folder(os.path.join(DISEASE_DIR, 'cow_lumpy'), 'Cow Lumpy')
+
+# Auto-copy healthy
+print("\n🔄 Copying healthy images...")
+copied = 0
+for breed, group in BREED_TO_GROUP.items():
+    src = os.path.join(BREED_DIR, breed)
+    dst = os.path.join(DISEASE_DIR, f"{group}_healthy")
+    if os.path.exists(src):
+        for f in os.listdir(src):
+            if f.lower().endswith(('.jpg','.jpeg','.png')):
+                try:
+                    img = Image.open(os.path.join(src, f)).convert('RGB')
+                    img.save(os.path.join(dst, f"healthy_{breed}_{f}"))
+                    copied += 1
+                except:
+                    pass
+print(f"✅ {copied} healthy images copied!")
+
+
+def load_image(path, label):
+    img = tf.io.read_file(path)
+    img = tf.image.decode_image(img, channels=3, expand_animations=False)
+    img = tf.ensure_shape(img, [None, None, 3])   # ← Fixed Shape Error
+    img = tf.image.resize(img, [IMG_H, IMG_W])
+    img = preprocess_input(img)
+    return img, label
+
+def augment(img, label):
+    img = tf.image.random_flip_left_right(img)
+    img = tf.image.random_brightness(img, 0.25)
+    img = tf.image.random_contrast(img, 0.65, 1.4)   # Good for black animals
+    img = tf.image.random_saturation(img, 0.8, 1.3)
+    img = tf.image.rot90(img, k=tf.random.uniform([], 0, 4, dtype=tf.int32))
+    return img, label
+
+def make_ds(paths, labels, train=False):
+    ds = tf.data.Dataset.from_tensor_slices((paths, labels))
+    ds = ds.map(load_image, num_parallel_calls=tf.data.AUTOTUNE)
+    if train:
+        ds = ds.map(augment, num_parallel_calls=tf.data.AUTOTUNE)
+        ds = ds.shuffle(300, seed=CFG['SEED'])
+    return ds.batch(CFG['BATCH_SIZE']).prefetch(tf.data.AUTOTUNE)
+
+# Collect Data
+def collect_breed():
+    paths, labels = [], []
+    for i, cls in enumerate(BREED_CLASSES):
+        folder = os.path.join(BREED_DIR, cls)
+        for f in os.listdir(folder):
+            if f.lower().endswith(('.jpg','.jpeg','.png')):
+                paths.append(os.path.join(folder, f))
+                labels.append(i)
+    return paths, labels
+
+def collect_disease():
+    paths, labels = [], []
+    for lbl, fname in [(0,'buffalo_healthy'),(0,'cow_healthy'),(1,'buffalo_lumpy'),(1,'cow_lumpy')]:
+        folder = os.path.join(DISEASE_DIR, fname)
+        for f in os.listdir(folder):
+            if f.lower().endswith(('.jpg','.jpeg','.png')):
+                paths.append(os.path.join(folder, f))
+                labels.append(lbl)
+    return paths, labels
+
+
+def build_model(num_classes):
+    base = EfficientNetB3(include_top=False, weights='imagenet', 
+                         input_shape=(IMG_H, IMG_W, 3))
+    base.trainable = False
+    
+    model = keras.Sequential([
+        base,
+        keras.layers.GlobalAveragePooling2D(),
+        keras.layers.Dropout(0.4),
+        keras.layers.Dense(256, activation='relu'),
+        keras.layers.BatchNormalization(),
+        keras.layers.Dropout(0.3),
+        keras.layers.Dense(num_classes, activation='softmax' if num_classes > 1 else 'sigmoid')
+    ])
+    return model
+
+def train_model(model, train_ds, val_ds, epochs, save_path, binary=False):
+    loss = 'binary_crossentropy' if binary else 'sparse_categorical_crossentropy'
+    model.compile(optimizer=keras.optimizers.Adam(0.001), loss=loss, metrics=['accuracy'])
+    model.fit(train_ds, validation_data=val_ds, epochs=epochs, verbose=1)
+    model.save(save_path)
+    return model
+
+
+print("\n🏋️ Training Breed Model...")
+bp, bl = collect_breed()
+split = int(0.8 * len(bp))
+breed_model = build_model(4)
+breed_train = make_ds(bp[:split], bl[:split], train=True)
+breed_val = make_ds(bp[split:], bl[split:])
+breed_model = train_model(breed_model, breed_train, breed_val, CFG['BREED_EPOCHS'], CFG['BREED_MODEL_PATH'])
+
+print("\n🏋️ Training Disease Model...")
+dp, dl = collect_disease()
+split = int(0.8 * len(dp))
+dis_model = build_model(1)
+dis_train = make_ds(dp[:split], dl[:split], train=True)
+dis_val = make_ds(dp[split:], dl[split:])
+dis_model = train_model(dis_model, dis_train, dis_val, CFG['DIS_EPOCHS'], CFG['DIS_MODEL_PATH'], binary=True)
+
+print("\n🎉 Training Completed!")
+
+
+breed_model = keras.models.load_model(CFG['BREED_MODEL_PATH'])
+disease_model = keras.models.load_model(CFG['DIS_MODEL_PATH'])
+
+BREED_NAMES = ['Surti Buffalo 🐃', 'Murrah Buffalo 🐃', 'Sahiwal Cow 🐄', 'Gir Cow 🐄']
+
+def predict(image):
+    if image is None:
+        return "Upload an image first", ""
+    
+    img = Image.fromarray(image).resize((224, 224)).convert('RGB')
+    arr = np.expand_dims(preprocess_input(np.array(img, dtype=np.float32)), 0)
+    
+    breed_pred = breed_model.predict(arr, verbose=0)[0]
+    breed_idx = np.argmax(breed_pred)
+    breed_name = BREED_NAMES[breed_idx]
+    breed_conf = float(breed_pred[breed_idx] * 100)
+    
+    dis_prob = float(disease_model.predict(arr, verbose=0)[0])
+    status = "🦠 LUMPY INFECTED" if dis_prob >= 0.5 else "✅ HEALTHY"
+    dis_conf = float(max(dis_prob, 1 - dis_prob) * 100)
+    
+    result = f"**Breed:** {breed_name} ({breed_conf:.1f}%)\n**Status:** {status} ({dis_conf:.1f}%)"
+    return result, f"Breed Confidence: {breed_conf:.1f}% | Disease Confidence: {dis_conf:.1f}%"
+
+with gr.Blocks(title="LivestockAI Fast") as app:
+    gr.Markdown("# 🐄🐃 LivestockAI - Fast & Accurate")
+    gr.Markdown("**Black Murrah Buffalo bhi achhe se recognize karta hai**")
+    
+    with gr.Row():
+        inp = gr.Image(type="numpy", label="Upload Photo")
+        btn = gr.Button("🔍 Detect", variant="primary")
+    
+    out1 = gr.Textbox(label="Prediction Result", lines=3)
+    out2 = gr.Textbox(label="Confidence")
+
+    btn.click(predict, inputs=inp, outputs=[out1, out2])
+
+print("\n🚀 Launching Gradio...")
+app.launch(share=True)
